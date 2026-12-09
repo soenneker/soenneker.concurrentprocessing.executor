@@ -47,6 +47,6 @@
 
     <ItemGroup>
         <PackageReference Include="Soenneker.Extensions.Enumerable" Version="11.0.712" />
-        <PackageReference Include="Soenneker.Utils.Delay" Version="11.0.115" />
+        <PackageReference Include="Soenneker.Utils.Delay" Version="11.0.117" />
     </ItemGroup>
 </Project>
