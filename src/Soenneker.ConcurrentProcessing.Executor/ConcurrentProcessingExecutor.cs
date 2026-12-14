@@ -6,8 +6,6 @@ using Soenneker.Extensions.ValueTask;
 using Soenneker.Utils.Delay;
 using Soenneker.Utils.Random;
 using System;
-using System.Buffers;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Runtime.ExceptionServices;
 using System.Threading;
@@ -34,27 +32,15 @@ public sealed class ConcurrentProcessingExecutor : IConcurrentProcessingExecutor
 
         int workersCount = Math.Min(_maxConcurrency, taskFactories.Count);
 
-        Task[] workers = ArrayPool<Task>.Shared.Rent(workersCount);
-
-        // Shared ref-type counter; initialize to -1 so first Increment() returns 0.
-        var state = new WorkerState();
-
-        for (var w = 0; w < workersCount; w++)
-            workers[w] = WorkerCore(taskFactories, state, cancellationToken, _logger);
-
-        try
+        WorkerState state = WorkerState.Rent();
+        for (int w = 0; w < workersCount; w++)
         {
-            await Task.WhenAll(workers.AsSpan(0, workersCount))
-                      .NoSync();
+            Task worker = WorkerCore(taskFactories, state, cancellationToken, _logger);
+            if (!state.Track(worker, workersCount))
+                break;
+        }
 
-            if (state.Errors is { IsEmpty: false } errors)
-                throw new AggregateException(errors);
-        }
-        finally
-        {
-            Array.Clear(workers, 0, workersCount);
-            ArrayPool<Task>.Shared.Return(workers, clearArray: false);
-        }
+        await state.Finish().NoSync();
     }
 
     private static async Task WorkerCore(List<Func<Task>> taskFactories, WorkerState state,
@@ -98,26 +84,15 @@ public sealed class ConcurrentProcessingExecutor : IConcurrentProcessingExecutor
 
         int workersCount = Math.Min(_maxConcurrency, tasks.Count);
 
-        Task[] workers = ArrayPool<Task>.Shared.Rent(workersCount);
-
-        var state = new WorkerState();
-
-        for (var w = 0; w < workersCount; w++)
-            workers[w] = RetryWorkerCore(tasks, state, maxRetries, initialDelayMs, cancellationToken, _logger);
-
-        try
+        WorkerState state = WorkerState.Rent();
+        for (int w = 0; w < workersCount; w++)
         {
-            await Task.WhenAll(workers.AsSpan(0, workersCount))
-                      .NoSync();
+            Task worker = RetryWorkerCore(tasks, state, maxRetries, initialDelayMs, cancellationToken, _logger);
+            if (!state.Track(worker, workersCount))
+                break;
+        }
 
-            if (state.Errors is { IsEmpty: false } errors)
-                throw new AggregateException(errors);
-        }
-        finally
-        {
-            Array.Clear(workers, 0, workersCount);
-            ArrayPool<Task>.Shared.Return(workers, clearArray: false);
-        }
+        await state.Finish().NoSync();
     }
 
     private static async Task RetryWorkerCore(List<Func<CancellationToken, ValueTask>> tasks, WorkerState state,
@@ -172,26 +147,15 @@ public sealed class ConcurrentProcessingExecutor : IConcurrentProcessingExecutor
             return;
         }
 
-        Task[] workers = ArrayPool<Task>.Shared.Rent(workersCount);
-
-        var state = new WorkerState();
-
-        for (var w = 0; w < workersCount; w++)
-            workers[w] = GenericWorkerCore(states, work, state, cancellationToken, _logger);
-
-        try
+        WorkerState state = WorkerState.Rent();
+        for (int w = 0; w < workersCount; w++)
         {
-            await Task.WhenAll(workers.AsSpan(0, workersCount))
-                      .NoSync();
+            Task worker = GenericWorkerCore(states, work, state, cancellationToken, _logger);
+            if (!state.Track(worker, workersCount))
+                break;
+        }
 
-            if (state.Errors is { IsEmpty: false } errors)
-                throw new AggregateException(errors);
-        }
-        finally
-        {
-            Array.Clear(workers, 0, workersCount);
-            ArrayPool<Task>.Shared.Return(workers, clearArray: false);
-        }
+        await state.Finish().NoSync();
     }
 
     private async ValueTask ExecuteSequential<TState>(IReadOnlyList<TState> states,
@@ -250,24 +214,6 @@ public sealed class ConcurrentProcessingExecutor : IConcurrentProcessingExecutor
 
                 state.AddError(ex);
             }
-        }
-    }
-
-    private sealed class WorkerState
-    {
-        internal int Index = -1;
-        internal ConcurrentQueue<Exception>? Errors;
-
-        internal void AddError(Exception error)
-        {
-            ConcurrentQueue<Exception>? errors = Volatile.Read(ref Errors);
-            if (errors is null)
-            {
-                lock (this)
-                    errors = Errors ??= new ConcurrentQueue<Exception>();
-            }
-
-            errors.Enqueue(error);
         }
     }
 
