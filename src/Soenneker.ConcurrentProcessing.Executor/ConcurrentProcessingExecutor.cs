@@ -7,7 +7,6 @@ using Soenneker.Utils.Delay;
 using Soenneker.Utils.Random;
 using System;
 using System.Collections.Generic;
-using System.Runtime.ExceptionServices;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -120,7 +119,7 @@ public sealed class ConcurrentProcessingExecutor : IConcurrentProcessingExecutor
         WorkerState state = WorkerState.Rent();
         for (int w = 0; w < workersCount; w++)
         {
-            Task worker = RetryWorkerCore(tasks, state, maxRetries, initialDelayMs, cancellationToken, _logger);
+            Task worker = RetryWorkerCore(tasks, state, workersCount == 1, maxRetries, initialDelayMs, cancellationToken, _logger);
             if (!state.Track(worker, workersCount))
                 break;
         }
@@ -129,22 +128,19 @@ public sealed class ConcurrentProcessingExecutor : IConcurrentProcessingExecutor
     }
 
     private static async Task RetryWorkerCore(List<Func<CancellationToken, ValueTask>> tasks, WorkerState state,
-        int maxRetries, int initialDelayMs, CancellationToken cancellationToken, ILogger? logger)
+        bool singleWorker, int maxRetries, int initialDelayMs, CancellationToken cancellationToken, ILogger? logger)
     {
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            int i = Interlocked.Increment(ref state.Index);
+            int i = singleWorker ? ++state.Index : Interlocked.Increment(ref state.Index);
             if ((uint)i >= (uint)tasks.Count)
                 break;
 
             try
             {
-                // No closure: ValueTuple state + static delegate
-                (Func<CancellationToken, ValueTask> Task, CancellationToken Ct) opState = (Task: tasks[i], Ct: cancellationToken);
-
-                await RetryWithBackoff(static s => s.Task(s.Ct), opState, maxRetries, initialDelayMs, cancellationToken)
+                await RetryWithBackoff(tasks[i], maxRetries, initialDelayMs, cancellationToken)
                     .NoSync();
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -250,21 +246,19 @@ public sealed class ConcurrentProcessingExecutor : IConcurrentProcessingExecutor
         }
     }
 
-    private static async ValueTask RetryWithBackoff<TState>(Func<TState, ValueTask> operation, TState operationState, int maxRetries, int initialDelayMs,
+    private static async ValueTask RetryWithBackoff(Func<CancellationToken, ValueTask> operation, int maxRetries, int initialDelayMs,
         CancellationToken cancellationToken, int maxDelayMs = 30_000)
     {
-        Exception? last = null;
-
         // Wait using the current delay value, then increase for the next failure.
         int delay = Math.Clamp(initialDelayMs, 1, maxDelayMs);
 
-        for (var attempt = 1; attempt <= maxRetries; attempt++)
+        for (var attempt = 1; ; attempt++)
         {
             cancellationToken.ThrowIfCancellationRequested();
 
             try
             {
-                await operation(operationState)
+                await operation(cancellationToken)
                     .NoSync();
                 return;
             }
@@ -272,13 +266,8 @@ public sealed class ConcurrentProcessingExecutor : IConcurrentProcessingExecutor
             {
                 throw;
             }
-            catch (Exception ex)
+            catch (Exception) when (attempt < maxRetries)
             {
-                last = ex;
-
-                if (attempt == maxRetries)
-                    break;
-
                 int jitter = RandomUtil.Next(0, delay + 1);
 
                 await DelayUtil.Delay(jitter, null, cancellationToken)
@@ -287,8 +276,5 @@ public sealed class ConcurrentProcessingExecutor : IConcurrentProcessingExecutor
                 delay = Math.Min(delay << 1, maxDelayMs);
             }
         }
-
-        ExceptionDispatchInfo.Capture(last!)
-                             .Throw();
     }
 }

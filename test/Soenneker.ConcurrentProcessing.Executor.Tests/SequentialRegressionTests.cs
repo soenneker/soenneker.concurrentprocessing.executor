@@ -9,6 +9,38 @@ namespace Soenneker.ConcurrentProcessing.Executor.Tests;
 public class SequentialRegressionTests
 {
     [Test]
+    public async ValueTask Retry_preserves_the_final_error_and_advances_to_the_next_item(CancellationToken cancellationToken)
+    {
+        var executor = new ConcurrentProcessingExecutor(1);
+        var failure = new InvalidOperationException();
+        int attempts = 0;
+        bool completed = false;
+        var tasks = new List<Func<CancellationToken, ValueTask>>
+        {
+            async token =>
+            {
+                await Task.Yield();
+                attempts++;
+                if (attempts == 1)
+                    throw new ArgumentException();
+
+                throw failure;
+            },
+            token =>
+            {
+                completed = true;
+                return ValueTask.CompletedTask;
+            }
+        };
+
+        Func<Task> run = async () => await executor.ExecuteWithRetry(tasks, 2, 0, cancellationToken);
+        var result = await run.Should().ThrowAsync<AggregateException>();
+        result.Which.InnerExceptions.Should().ContainSingle().Which.Should().BeSameAs(failure);
+        attempts.Should().Be(2);
+        completed.Should().BeTrue();
+    }
+
+    [Test]
     public async ValueTask SequentialFailuresAreAggregatedAfterRemainingItems(CancellationToken cancellationToken)
     {
         var seen = new List<int>();
