@@ -31,6 +31,11 @@ public sealed class ConcurrentProcessingExecutor : IConcurrentProcessingExecutor
             return;
 
         int workersCount = Math.Min(_maxConcurrency, taskFactories.Count);
+        if (workersCount == 1)
+        {
+            await ExecuteSequential(taskFactories, cancellationToken).NoSync();
+            return;
+        }
 
         WorkerState state = WorkerState.Rent();
         for (int w = 0; w < workersCount; w++)
@@ -41,6 +46,34 @@ public sealed class ConcurrentProcessingExecutor : IConcurrentProcessingExecutor
         }
 
         await state.Finish().NoSync();
+    }
+
+    private async ValueTask ExecuteSequential(List<Func<Task>> factories, CancellationToken cancellationToken)
+    {
+        List<Exception>? errors = null;
+        for (int i = 0; i < factories.Count; i++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                await factories[i]().NoSync();
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                if (_logger is not null)
+                    Log.LogWorkerError(_logger, i, ex);
+                (errors ??= new List<Exception>()).Add(ex);
+            }
+        }
+
+        // Match the worker loop's cancellation check after the final item.
+        cancellationToken.ThrowIfCancellationRequested();
+        if (errors is not null)
+            throw new AggregateException(errors);
     }
 
     private static async Task WorkerCore(List<Func<Task>> taskFactories, WorkerState state,
