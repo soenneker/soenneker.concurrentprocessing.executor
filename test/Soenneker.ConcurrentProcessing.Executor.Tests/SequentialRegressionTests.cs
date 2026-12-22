@@ -9,6 +9,34 @@ namespace Soenneker.ConcurrentProcessing.Executor.Tests;
 public class SequentialRegressionTests
 {
     [Test]
+    [Arguments(1)]
+    [Arguments(2)]
+    public async Task Pending_workers_are_awaited_after_synchronous_drain(int pending, CancellationToken cancellationToken)
+    {
+        var executor = new ConcurrentProcessingExecutor(4);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int seen = 0;
+        ValueTask batch = executor.Execute<int>([0, 1, 2, 3, 4], (index, _) =>
+        {
+            seen++;
+            return index < pending ? new ValueTask(release.Task) : ValueTask.CompletedTask;
+        }, cancellationToken);
+
+        try
+        {
+            seen.Should().Be(5);
+            batch.IsCompleted.Should().BeFalse();
+        }
+        finally
+        {
+            release.TrySetResult();
+        }
+
+        await batch;
+        await executor.Execute<int>([1, 2], (_, _) => ValueTask.CompletedTask, cancellationToken);
+    }
+
+    [Test]
     public async ValueTask Retry_preserves_the_final_error_and_advances_to_the_next_item(CancellationToken cancellationToken)
     {
         var executor = new ConcurrentProcessingExecutor(1);
